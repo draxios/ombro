@@ -15,7 +15,11 @@ ombro/
 ├── CMakeLists.txt         # Build configuration (generates VS 2022 solution)
 ├── ombro.def              # DLL export definitions (undecorated symbols)
 ├── .gitignore             # Build artifacts exclusions
+├── .github/workflows/
+│   └── build.yml          # CI: MSVC x64/Win32 + MinGW cross-compile, export check
 └── src/
+    ├── version.h          # Single source of truth for version number + host description
+    ├── ombro.rc           # Windows VERSIONINFO resource
     ├── plugin.h           # Winamp/Cabrio vis plugin interface (structs, IPC, commands)
     ├── plugin.cpp         # DLL entry point, exports, plugin lifecycle, window management
     ├── shaders.h          # Embedded HLSL shaders (wireframe + fullscreen fade)
@@ -31,9 +35,17 @@ ombro/
 - Exports `winampVisGetHeader` and `cabrioVisGetHeader` via C linkage
 - One module: "Ombro" — Init/Render/Quit on the vis thread, Config on the UI thread
 - Window procedure handles keyboard (Esc, F11, arrows, space), host commands (WM_COMMAND), and fullscreen toggle
+- **Threading**: the window is created on the vis thread and messages are pumped from `Render`, so WndProc, Init, Render and Quit all share one thread — no locking. `Config` (UI thread) only shows a dialog
+- Window is created per-monitor DPI aware (dynamically loaded, Win10 1607+) and handles `WM_DPICHANGED`
+- Borderless fullscreen hides the cursor and keeps the display awake (`SetThreadExecutionState`)
+- Rendering is skipped while minimized (audio analysis and preset clock keep running)
+- Window title shows the active preset name
+- Host description string is plain ASCII (hosts display it in the ANSI code page)
 
 ### Renderer (`renderer.h`, `renderer.cpp`)
-- Direct3D 11 with feature level 11.0 (fallback to 10.1)
+- Direct3D 11 with feature level 11.0 (fallback to 10.1); device creation falls back hardware → WARP, flip-model swap chain (`FLIP_DISCARD` → `FLIP_SEQUENTIAL`) → legacy `DISCARD` for Windows 7, and debug layer → no debug layer
+- Every D3D call that can fail is checked. **Device lost** (removed/reset/hung, or render targets that can't be rebuilt after a resize) sets `IsDeviceLost()`; the plugin calls `HandleDeviceLost()` each frame until the whole pipeline is rebuilt. Draw calls are no-ops while not ready
+- DXGI's Alt+Enter exclusive-fullscreen is disabled (`DXGI_MWA_NO_ALT_ENTER`) — we use our own borderless fullscreen
 - **Ping-pong afterglow**: two R16G16B16A16_FLOAT offscreen render targets for banding-free fade trails; each frame fades the previous frame and composites new wireframe, then copies to the swap chain back buffer
 - **Additive blending** for wireframe lines — creates phosphor-glow at line intersections (WhiteCap signature)
 - Shaders compiled at runtime from embedded HLSL strings via `D3DCompile`
@@ -60,6 +72,10 @@ ombro/
 - **32 presets** ordered as a curated 8-act visual journey (calm awakening → exploration → building energy → heat → peak intensity → exotic radial → digital → wind down), sequential cycling like WhiteCap's slideshow with smooth morphing transitions (~2.5s)
 - Auto-cycles presets every 15 seconds in sequential order
 - Camera orbits with beat-reactive shake, FOV per preset, gentle roll, and look-at drift
+- **Integrated phases**: every preset-controlled speed (wave, ripple, spiral, warp, flow, camera orbit, hue cycling) advances a phase accumulator (`phase += dt * speed`) rather than computing `time * speed`. This keeps motion continuous while speeds morph — `time * speed` made transitions whip around harder the longer the visualizer ran. `time_` and phases wrap at 200π, so **every constant multiplier applied to them must be a multiple of 0.01** to stay continuous across the wrap
+- **Frame-rate independence**: audio smoothing, beat decay and afterglow fade are tuned at 60 fps and converted with `1 - (1-k)^(dt·60)`, so 30/60/144 Hz look identical
+- **Morph retargeting**: a transition starts from a snapshot of what's on screen (`fromPreset_`), so pressing next/prev/random mid-morph never pops. Hue morphs take the short way round the color wheel
+- Random preset never repeats the current one
 
 ### Shaders (`shaders.h`)
 - `g_wireframeVS` / `g_wireframePS` — transform vertices by view-proj matrix, pass-through per-vertex color
@@ -74,13 +90,25 @@ ombro/
 cmake -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 
-# Output: build/bin/vis_ombro.dll
+# Output: build/bin/x64/vis_ombro.dll  (build/bin/x86/ for -A Win32)
 # Deploy to Cabrio's Plugins/ directory
 ```
 
 For x86: use `-A Win32` instead of `-A x64`.
 
-**Linked libraries:** `d3d11.lib`, `dxgi.lib`, `d3dcompiler.lib`, `user32.lib`, `gdi32.lib`, `shlwapi.lib`
+**Linked libraries:** `d3d11.lib`, `dxgi.lib`, `d3dcompiler.lib`, `user32.lib`, `gdi32.lib`
+
+The C/C++ runtime is linked statically (`/MT`) so users don't need the VC++ Redistributable. MSVC builds use `/W4 /sdl /guard:cf /utf-8 /permissive-` and link with `/GUARD:CF`.
+
+**Cross-compiling from Linux** (compile checks; CI runs this with `-Werror`):
+
+```bash
+# toolchain file: CMAKE_SYSTEM_NAME=Windows, compilers/windres = x86_64-w64-mingw32-* (or i686-w64-mingw32-*)
+cmake -S . -B build-mingw -DCMAKE_TOOLCHAIN_FILE=mingw.cmake -DCMAKE_BUILD_TYPE=Release
+cmake --build build-mingw
+```
+
+To bump the version, edit `src/version.h` only — the DLL description, config dialog and VERSIONINFO all read from it.
 
 ## Plugin Contract Summary
 
@@ -124,7 +152,7 @@ AGPL-3.0 — all source files must be compatible with this license. Any new depe
 
 ### AI Assistant Notes
 - Always read files before editing
-- This is a Windows-only project (Win32 DLL, D3D11) — code will not compile on Linux
+- This is a Windows-only project (Win32 DLL, D3D11) — it won't build natively on Linux, but it cross-compiles with MinGW-w64 (see Build). `visualization.cpp` has no Windows dependencies beyond `Vertex`, so it can be exercised natively with a stub `renderer.h`
 - The plugin interface structs in `plugin.h` must match the Winamp/Cabrio ABI exactly — do not modify field order, sizes, or alignment
 - Do not add unnecessary abstractions; the renderer and visualization are intentionally simple classes
 - Respect the AGPL-3.0 license when suggesting dependencies

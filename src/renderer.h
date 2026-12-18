@@ -38,15 +38,22 @@ public:
 
     int GetWidth() const { return width_; }
     int GetHeight() const { return height_; }
+
+    // True when the GPU device was removed/reset or render targets could not
+    // be rebuilt. Call HandleDeviceLost() to rebuild the whole pipeline.
     bool IsDeviceLost() const { return deviceLost_; }
     bool HandleDeviceLost();
 
 private:
+    bool CreatePipeline();
     bool CreateDeviceAndSwapChain(HWND hwnd, int w, int h);
     bool CreateRenderTargets();
     bool CreateShaders();
     bool CreateBuffers();
+    bool CreateStates();
+    bool CreateDynamicBuffer(UINT byteWidth, UINT bindFlags, ID3D11Buffer** out);
     void ReleaseRenderTargets();
+    bool IsReady() const;
 
     HWND hwnd_ = nullptr;
     int width_ = 0;
@@ -76,7 +83,6 @@ private:
     // States
     ID3D11RasterizerState*   wireRaster_  = nullptr;
     ID3D11RasterizerState*   solidRaster_ = nullptr;
-    ID3D11BlendState*        blendState_  = nullptr;
     ID3D11BlendState*        additiveBlendState_ = nullptr;
     ID3D11SamplerState*      sampler_     = nullptr;
     ID3D11DepthStencilState* noDepthState_ = nullptr;

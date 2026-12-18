@@ -23,6 +23,14 @@ static void SafeRelease(T*& ptr) {
 // Check HRESULT and return false on failure
 #define HR_CHECK(hr) do { if (FAILED(hr)) return false; } while(0)
 
+// HRESULTs that mean the GPU device is gone and the pipeline must be rebuilt
+static bool IsDeviceLostError(HRESULT hr) {
+    return hr == DXGI_ERROR_DEVICE_REMOVED
+        || hr == DXGI_ERROR_DEVICE_RESET
+        || hr == DXGI_ERROR_DEVICE_HUNG
+        || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
 static ID3DBlob* CompileShader(const char* source, const char* entry, const char* target) {
     ID3DBlob* blob = nullptr;
     ID3DBlob* errors = nullptr;
@@ -40,63 +48,25 @@ Renderer::~Renderer() {
 
 bool Renderer::Init(HWND hwnd, int width, int height) {
     hwnd_ = hwnd;
-    width_ = width;
-    height_ = height;
+    width_ = width > 0 ? width : 1;
+    height_ = height > 0 ? height : 1;
+    deviceLost_ = false;
 
-    if (!CreateDeviceAndSwapChain(hwnd, width, height)) return false;
+    if (!CreatePipeline()) {
+        Shutdown();
+        return false;
+    }
+    return true;
+}
+
+// Create every D3D object. Shared by Init() and HandleDeviceLost().
+bool Renderer::CreatePipeline() {
+    if (!CreateDeviceAndSwapChain(hwnd_, width_, height_)) return false;
     if (!CreateRenderTargets()) return false;
     if (!CreateShaders()) return false;
     if (!CreateBuffers()) return false;
-
-    // Wireframe rasterizer
-    D3D11_RASTERIZER_DESC rd = {};
-    rd.FillMode = D3D11_FILL_WIREFRAME;
-    rd.CullMode = D3D11_CULL_NONE;
-    rd.DepthClipEnable = TRUE;
-    rd.AntialiasedLineEnable = TRUE;
-    HR_CHECK(device_->CreateRasterizerState(&rd, &wireRaster_));
-
-    // Solid rasterizer (for fullscreen quad)
-    rd.FillMode = D3D11_FILL_SOLID;
-    HR_CHECK(device_->CreateRasterizerState(&rd, &solidRaster_));
-
-    // Alpha blending (for fade pass)
-    D3D11_BLEND_DESC bd = {};
-    bd.RenderTarget[0].BlendEnable = TRUE;
-    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-    bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
-    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    HR_CHECK(device_->CreateBlendState(&bd, &blendState_));
-
-    // Additive blending (for wireframe — phosphor glow at intersections)
-    D3D11_BLEND_DESC abd = {};
-    abd.RenderTarget[0].BlendEnable = TRUE;
-    abd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-    abd.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
-    abd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    abd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    abd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
-    abd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    abd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    HR_CHECK(device_->CreateBlendState(&abd, &additiveBlendState_));
-
-    // Sampler
-    D3D11_SAMPLER_DESC sd = {};
-    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    HR_CHECK(device_->CreateSamplerState(&sd, &sampler_));
-
-    // No depth testing
-    D3D11_DEPTH_STENCIL_DESC dsd = {};
-    dsd.DepthEnable = FALSE;
-    HR_CHECK(device_->CreateDepthStencilState(&dsd, &noDepthState_));
-
+    if (!CreateStates()) return false;
+    currentFrame_ = 0;
     return true;
 }
 
@@ -112,7 +82,6 @@ void Renderer::Shutdown() {
     SafeRelease(fadePS_);
     SafeRelease(wireRaster_);
     SafeRelease(solidRaster_);
-    SafeRelease(blendState_);
     SafeRelease(additiveBlendState_);
     SafeRelease(sampler_);
     SafeRelease(noDepthState_);
@@ -123,29 +92,40 @@ void Renderer::Shutdown() {
     SafeRelease(swapChain_);
     SafeRelease(context_);
     SafeRelease(device_);
+    maxVertices_ = 0;
+    maxIndices_ = 0;
+}
+
+bool Renderer::IsReady() const {
+    return !deviceLost_ && context_ && swapChain_ && backBufferRTV_
+        && frameRTV_[0] && frameRTV_[1] && frameSRV_[0] && frameSRV_[1]
+        && vertexBuffer_ && indexBuffer_;
 }
 
 void Renderer::Resize(int width, int height) {
     if (width <= 0 || height <= 0) return;
     if (width == width_ && height == height_) return;
-    if (!device_ || !context_ || !swapChain_) return;
 
     width_ = width;
     height_ = height;
+
+    // While the device is lost, HandleDeviceLost() will build at the new size
+    if (deviceLost_ || !device_ || !context_ || !swapChain_) return;
 
     context_->OMSetRenderTargets(0, nullptr, nullptr);
     ReleaseRenderTargets();
     SafeRelease(backBufferRTV_);
 
     HRESULT hr = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+    // Any failure here leaves us without render targets; a full rebuild recovers
+    if (FAILED(hr) || !CreateRenderTargets()) {
         deviceLost_ = true;
-        return;
     }
-    CreateRenderTargets();
 }
 
 void Renderer::BeginFrame(float fadeAmount) {
+    if (!IsReady()) return;
+
     int prev = currentFrame_;
     int curr = 1 - currentFrame_;
 
@@ -189,45 +169,54 @@ void Renderer::BeginFrame(float fadeAmount) {
     context_->OMSetDepthStencilState(noDepthState_, 0);
 }
 
+bool Renderer::CreateDynamicBuffer(UINT byteWidth, UINT bindFlags, ID3D11Buffer** out) {
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = byteWidth;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = bindFlags;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    return SUCCEEDED(device_->CreateBuffer(&bd, nullptr, out));
+}
+
 void Renderer::DrawLines(const Vertex* vertices, int vertexCount,
                          const uint32_t* indices, int indexCount,
                          const float* viewProj) {
     if (!vertices || vertexCount <= 0 || !indices || indexCount <= 0) return;
+    if (!IsReady()) return;
 
-    // Grow vertex buffer if needed
+    // Grow vertex buffer if needed. On failure, reset capacity so we retry
+    // next frame instead of mapping a null buffer.
     if (vertexCount > maxVertices_) {
         SafeRelease(vertexBuffer_);
-        maxVertices_ = vertexCount + 1024;
-        D3D11_BUFFER_DESC bd = {};
-        bd.ByteWidth = maxVertices_ * sizeof(Vertex);
-        bd.Usage = D3D11_USAGE_DYNAMIC;
-        bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (FAILED(device_->CreateBuffer(&bd, nullptr, &vertexBuffer_))) return;
+        int newMax = vertexCount + 1024;
+        if (!CreateDynamicBuffer(newMax * sizeof(Vertex), D3D11_BIND_VERTEX_BUFFER, &vertexBuffer_)) {
+            maxVertices_ = 0;
+            return;
+        }
+        maxVertices_ = newMax;
     }
 
     // Grow index buffer if needed
     if (indexCount > maxIndices_) {
         SafeRelease(indexBuffer_);
-        maxIndices_ = indexCount + 2048;
-        D3D11_BUFFER_DESC bd = {};
-        bd.ByteWidth = maxIndices_ * sizeof(uint32_t);
-        bd.Usage = D3D11_USAGE_DYNAMIC;
-        bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
-        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (FAILED(device_->CreateBuffer(&bd, nullptr, &indexBuffer_))) return;
+        int newMax = indexCount + 2048;
+        if (!CreateDynamicBuffer(newMax * sizeof(uint32_t), D3D11_BIND_INDEX_BUFFER, &indexBuffer_)) {
+            maxIndices_ = 0;
+            return;
+        }
+        maxIndices_ = newMax;
     }
 
     // Upload vertex data
     D3D11_MAPPED_SUBRESOURCE mapped;
     HRESULT hr = context_->Map(vertexBuffer_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-    if (FAILED(hr)) return;
+    if (FAILED(hr)) { if (IsDeviceLostError(hr)) deviceLost_ = true; return; }
     memcpy(mapped.pData, vertices, vertexCount * sizeof(Vertex));
     context_->Unmap(vertexBuffer_, 0);
 
     // Upload index data
     hr = context_->Map(indexBuffer_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-    if (FAILED(hr)) return;
+    if (FAILED(hr)) { if (IsDeviceLostError(hr)) deviceLost_ = true; return; }
     memcpy(mapped.pData, indices, indexCount * sizeof(uint32_t));
     context_->Unmap(indexBuffer_, 0);
 
@@ -250,9 +239,12 @@ void Renderer::DrawLines(const Vertex* vertices, int vertexCount,
 }
 
 void Renderer::EndFrame() {
+    if (!IsReady()) return;
+
     int curr = 1 - currentFrame_;
 
-    // Copy current frame texture to back buffer
+    // Copy current frame texture to back buffer. Flip-model swap chains unbind
+    // the back buffer after Present, so it is rebound every frame.
     context_->OMSetRenderTargets(1, &backBufferRTV_, nullptr);
     float clearColor[4] = {0, 0, 0, 1};
     context_->ClearRenderTargetView(backBufferRTV_, clearColor);
@@ -283,7 +275,7 @@ void Renderer::EndFrame() {
     context_->PSSetShaderResources(0, 1, &nullSRV);
 
     HRESULT hr = swapChain_->Present(1, 0);
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+    if (IsDeviceLostError(hr)) {
         deviceLost_ = true;
         return;
     }
@@ -294,55 +286,11 @@ bool Renderer::HandleDeviceLost() {
     if (!deviceLost_) return true;
 
     Shutdown();
-
-    if (!CreateDeviceAndSwapChain(hwnd_, width_, height_)) return false;
-    if (!CreateRenderTargets()) return false;
-    if (!CreateShaders()) return false;
-    if (!CreateBuffers()) return false;
-
-    // Recreate states
-    D3D11_RASTERIZER_DESC rd = {};
-    rd.FillMode = D3D11_FILL_WIREFRAME;
-    rd.CullMode = D3D11_CULL_NONE;
-    rd.DepthClipEnable = TRUE;
-    rd.AntialiasedLineEnable = TRUE;
-    if (FAILED(device_->CreateRasterizerState(&rd, &wireRaster_))) return false;
-    rd.FillMode = D3D11_FILL_SOLID;
-    if (FAILED(device_->CreateRasterizerState(&rd, &solidRaster_))) return false;
-
-    D3D11_BLEND_DESC bd = {};
-    bd.RenderTarget[0].BlendEnable = TRUE;
-    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-    bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
-    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(device_->CreateBlendState(&bd, &blendState_))) return false;
-
-    D3D11_BLEND_DESC abd = {};
-    abd.RenderTarget[0].BlendEnable = TRUE;
-    abd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-    abd.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
-    abd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    abd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    abd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
-    abd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    abd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(device_->CreateBlendState(&abd, &additiveBlendState_))) return false;
-
-    D3D11_SAMPLER_DESC sd = {};
-    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    if (FAILED(device_->CreateSamplerState(&sd, &sampler_))) return false;
-
-    D3D11_DEPTH_STENCIL_DESC dsd = {};
-    dsd.DepthEnable = FALSE;
-    if (FAILED(device_->CreateDepthStencilState(&dsd, &noDepthState_))) return false;
-
+    if (!CreatePipeline()) {
+        // Stay "lost" and leave nothing half-built; the caller may retry later
+        Shutdown();
+        return false;
+    }
     deviceLost_ = false;
     return true;
 }
@@ -355,35 +303,64 @@ bool Renderer::CreateDeviceAndSwapChain(HWND hwnd, int w, int h) {
     scd.BufferDesc.Width = w;
     scd.BufferDesc.Height = h;
     scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    scd.BufferDesc.RefreshRate.Numerator = 60;
+    scd.BufferDesc.RefreshRate.Numerator = 0;   // let DXGI pick (windowed)
     scd.BufferDesc.RefreshRate.Denominator = 1;
     scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     scd.OutputWindow = hwnd;
     scd.SampleDesc.Count = 1;
     scd.Windowed = TRUE;
-    scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
     D3D_FEATURE_LEVEL featureLevel;
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
-    UINT flags = 0;
+
+    UINT flagOptions[2] = {0, 0};
+    int numFlagOptions = 1;
 #ifdef _DEBUG
-    flags |= D3D11_CREATE_DEVICE_DEBUG;
+    // Debug layer is only present with Graphics Tools installed; retry without it
+    flagOptions[0] = D3D11_CREATE_DEVICE_DEBUG;
+    numFlagOptions = 2;
 #endif
 
-    // Try hardware first, fall back to WARP software renderer
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-        levels, 2, D3D11_SDK_VERSION, &scd,
-        &swapChain_, &device_, &featureLevel, &context_);
+    // Hardware first, WARP software renderer as last resort
+    const D3D_DRIVER_TYPE drivers[] = {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 
-    if (FAILED(hr)) {
-        hr = D3D11CreateDeviceAndSwapChain(
-            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
-            levels, 2, D3D11_SDK_VERSION, &scd,
-            &swapChain_, &device_, &featureLevel, &context_);
+    // Flip model (Win10 / Win8) is lower-latency and composes better with DWM;
+    // legacy blt model keeps Windows 7 working.
+    const DXGI_SWAP_EFFECT effects[] = {
+        DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        DXGI_SWAP_EFFECT_DISCARD,
+    };
+
+    HRESULT hr = E_FAIL;
+    for (D3D_DRIVER_TYPE driver : drivers) {
+        for (DXGI_SWAP_EFFECT effect : effects) {
+            for (int f = 0; f < numFlagOptions; f++) {
+                scd.SwapEffect = effect;
+                hr = D3D11CreateDeviceAndSwapChain(
+                    nullptr, driver, nullptr, flagOptions[f],
+                    levels, 2, D3D11_SDK_VERSION, &scd,
+                    &swapChain_, &device_, &featureLevel, &context_);
+                if (SUCCEEDED(hr)) goto created;
+                SafeRelease(swapChain_);
+                SafeRelease(context_);
+                SafeRelease(device_);
+            }
+        }
     }
+    return false;
 
-    return SUCCEEDED(hr);
+created:
+    // We do our own borderless fullscreen (F11). Stop DXGI from hijacking
+    // Alt+Enter into exclusive mode, which would fight our window styles.
+    {
+        IDXGIFactory* factory = nullptr;
+        if (SUCCEEDED(swapChain_->GetParent(__uuidof(IDXGIFactory), (void**)&factory))) {
+            factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            factory->Release();
+        }
+    }
+    return true;
 }
 
 bool Renderer::CreateRenderTargets() {
@@ -456,32 +433,68 @@ bool Renderer::CreateShaders() {
 }
 
 bool Renderer::CreateBuffers() {
+    if (!CreateDynamicBuffer(INITIAL_MAX_VERTICES * sizeof(Vertex), D3D11_BIND_VERTEX_BUFFER, &vertexBuffer_))
+        return false;
     maxVertices_ = INITIAL_MAX_VERTICES;
+
+    if (!CreateDynamicBuffer(INITIAL_MAX_INDICES * sizeof(uint32_t), D3D11_BIND_INDEX_BUFFER, &indexBuffer_))
+        return false;
     maxIndices_ = INITIAL_MAX_INDICES;
 
-    D3D11_BUFFER_DESC bd = {};
-    bd.ByteWidth = maxVertices_ * sizeof(Vertex);
-    bd.Usage = D3D11_USAGE_DYNAMIC;
-    bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    device_->CreateBuffer(&bd, nullptr, &vertexBuffer_);
-
-    bd.ByteWidth = maxIndices_ * sizeof(uint32_t);
-    bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
-    device_->CreateBuffer(&bd, nullptr, &indexBuffer_);
-
     // Constant buffer for wireframe view-projection (64 bytes = 4x4 float matrix)
+    D3D11_BUFFER_DESC bd = {};
     bd.ByteWidth = 64;
     bd.Usage = D3D11_USAGE_DEFAULT;
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    bd.CPUAccessFlags = 0;
-    device_->CreateBuffer(&bd, nullptr, &constantBuffer_);
+    HR_CHECK(device_->CreateBuffer(&bd, nullptr, &constantBuffer_));
 
     // Constant buffer for fade alpha (16 bytes)
     bd.ByteWidth = 16;
-    device_->CreateBuffer(&bd, nullptr, &fadeConstBuffer_);
+    HR_CHECK(device_->CreateBuffer(&bd, nullptr, &fadeConstBuffer_));
 
-    return vertexBuffer_ && indexBuffer_ && constantBuffer_ && fadeConstBuffer_;
+    return true;
+}
+
+bool Renderer::CreateStates() {
+    // Wireframe rasterizer
+    D3D11_RASTERIZER_DESC rd = {};
+    rd.FillMode = D3D11_FILL_WIREFRAME;
+    rd.CullMode = D3D11_CULL_NONE;
+    rd.DepthClipEnable = TRUE;
+    rd.AntialiasedLineEnable = TRUE;
+    HR_CHECK(device_->CreateRasterizerState(&rd, &wireRaster_));
+
+    // Solid rasterizer (for fullscreen triangle)
+    rd.FillMode = D3D11_FILL_SOLID;
+    HR_CHECK(device_->CreateRasterizerState(&rd, &solidRaster_));
+
+    // Additive blending (for wireframe — phosphor glow at intersections)
+    D3D11_BLEND_DESC abd = {};
+    abd.RenderTarget[0].BlendEnable = TRUE;
+    abd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    abd.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+    abd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    abd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    abd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    abd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    abd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    HR_CHECK(device_->CreateBlendState(&abd, &additiveBlendState_));
+
+    // Sampler
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    HR_CHECK(device_->CreateSamplerState(&sd, &sampler_));
+
+    // No depth testing
+    D3D11_DEPTH_STENCIL_DESC dsd = {};
+    dsd.DepthEnable = FALSE;
+    HR_CHECK(device_->CreateDepthStencilState(&dsd, &noDepthState_));
+
+    return true;
 }
 
 void Renderer::ReleaseRenderTargets() {

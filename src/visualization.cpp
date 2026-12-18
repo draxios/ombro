@@ -14,18 +14,27 @@ static const float PI = 3.14159265358979323846f;
 // Wave function helpers (WhiteCap vocabulary: trwv, sqwv)
 // ============================================================
 
-// Triangle wave: sharper ridges than sine, continuous
-// Clamp sinf result to prevent asinf domain errors from float imprecision
+static const float INV_TWO_PI = 1.0f / (2.0f * PI);
+
+// Triangle wave: sharper ridges than sine, continuous.
+// Same shape as asin(sin(x))*2/PI (0 at x=0, +1 at PI/2, -1 at 3PI/2)
+// but computed with floor() instead of two transcendental calls.
 static float triWave(float x) {
-    float s = sinf(x);
-    if (s > 1.0f) s = 1.0f;
-    if (s < -1.0f) s = -1.0f;
-    return asinf(s) * (2.0f / PI);
+    float t = x * INV_TWO_PI + 0.25f;
+    float f = t - floorf(t);
+    return 1.0f - 4.0f * fabsf(f - 0.5f);
 }
 
-// Square wave: flat plateaus, hard transitions
+// Square wave: flat plateaus, hard transitions. Same sign as sin(x).
 static float sqWave(float x) {
-    return sinf(x) >= 0.0f ? 1.0f : -1.0f;
+    float t = x * INV_TWO_PI;
+    return (t - floorf(t)) < 0.5f ? 1.0f : -1.0f;
+}
+
+// Convert a per-frame smoothing factor tuned at 60 fps into one that gives
+// the same response at any frame rate.
+static float frameRateIndependent(float perFrameAt60, float dt) {
+    return 1.0f - powf(1.0f - perFrameAt60, dt * 60.0f);
 }
 
 // ============================================================
@@ -695,6 +704,19 @@ static float clamp01(float x) {
     return x < 0 ? 0 : (x > 1 ? 1 : x);
 }
 
+
+// Wrap a phase so it never grows large enough to lose float precision.
+static float wrapPhase(float x, float period) {
+    x = fmodf(x, period);
+    return x < 0 ? x + period : x;
+}
+
+// Wrap period for time_ and the integrated phases. Every multiplier applied
+// to them below is a multiple of 0.01 (0.1, 0.13, 0.15, 0.2, 0.25, 0.5, 0.6,
+// 0.7, 0.9, 1.1, 1.3, 1.5, 2, 47, 53...), so wrapping at 200*PI keeps every
+// sin/cos argument continuous. Keep new multipliers on that grid.
+static const float PHASE_WRAP = 200.0f * PI;
+
 // ============================================================
 // Initialization
 // ============================================================
@@ -719,33 +741,55 @@ void Visualization::Init() {
 
     currentPreset_ = 0;
     targetPreset_ = 0;
+    fromPreset_ = g_presets[0];
     morphT_ = 1.0f;
     time_ = 0;
+    lastDt_ = 0;
+    phase_ = {};
     presetTimer_ = 0;
+    presetChanged_ = true;
+
+    // Seed the shuffle RNG from the address of this object and a stack local
+    // (ASLR makes these vary per run) without pulling in platform headers.
+    int stackProbe = 0;
+    rngState_ = (uint32_t)(uintptr_t)this ^ (uint32_t)((uintptr_t)&stackProbe >> 4) ^ 0x9E3779B9u;
+    if (rngState_ == 0) rngState_ = 0x9E3779B9u;
 
     memset(&audio_, 0, sizeof(audio_));
     memset(prevSpectrum_, 0, sizeof(prevSpectrum_));
+    prevBassEnergy_ = 0;
 }
 
 // ============================================================
 // Audio analysis — fast attack, slow decay per bin
+// All smoothing factors are tuned at 60 fps and converted so the response
+// is identical on 30 Hz, 60 Hz and 144 Hz displays.
 // ============================================================
 
-void Visualization::AnalyzeAudio(const unsigned char spectrum[2][576],
+void Visualization::AnalyzeAudio(float dt,
+                                  const unsigned char spectrum[2][576],
                                   const unsigned char waveform[2][576]) {
+    const float kAttack   = frameRateIndependent(0.55f, dt);
+    const float kDecay    = frameRateIndependent(0.06f, dt);
+    const float kWave     = frameRateIndependent(0.4f, dt);
+    const float kBass     = frameRateIndependent(0.25f, dt);
+    const float kMid      = frameRateIndependent(0.2f, dt);
+    const float kTreble   = frameRateIndependent(0.15f, dt);
+    const float kFlux     = frameRateIndependent(0.3f, dt);
+
     float raw[256];
     for (int i = 0; i < 256; i++) {
         raw[i] = ((float)spectrum[0][i] + (float)spectrum[1][i]) * 0.5f / 255.0f;
         if (raw[i] > audio_.spectrum[i])
-            audio_.spectrum[i] = lerp(audio_.spectrum[i], raw[i], 0.55f);
+            audio_.spectrum[i] = lerp(audio_.spectrum[i], raw[i], kAttack);
         else
-            audio_.spectrum[i] = lerp(audio_.spectrum[i], raw[i], 0.06f);
+            audio_.spectrum[i] = lerp(audio_.spectrum[i], raw[i], kDecay);
     }
 
     for (int i = 0; i < 576; i++) {
         float sample = ((float)waveform[0][i] + (float)waveform[1][i]) * 0.5f;
         float normalized = (sample - 128.0f) / 128.0f;
-        audio_.waveform[i] = lerp(audio_.waveform[i], normalized, 0.4f);
+        audio_.waveform[i] = lerp(audio_.waveform[i], normalized, kWave);
     }
 
     float bass = 0, mid = 0, treble = 0;
@@ -756,17 +800,21 @@ void Visualization::AnalyzeAudio(const unsigned char spectrum[2][576],
     mid    /= 64.0f;
     treble /= 176.0f;
 
-    audio_.bass    = lerp(audio_.bass,    bass,   0.25f);
-    audio_.mid     = lerp(audio_.mid,     mid,    0.2f);
-    audio_.treble  = lerp(audio_.treble,  treble, 0.15f);
+    audio_.bass    = lerp(audio_.bass,    bass,   kBass);
+    audio_.mid     = lerp(audio_.mid,     mid,    kMid);
+    audio_.treble  = lerp(audio_.treble,  treble, kTreble);
     audio_.totalEnergy = audio_.bass * 0.5f + audio_.mid * 0.3f + audio_.treble * 0.2f;
 
-    float bassDerivative = bass - prevBassEnergy_;
-    prevBassEnergy_ = bass;
-    if (bassDerivative > 0.12f)
-        audio_.beatIntensity = 1.0f;
-    else
-        audio_.beatIntensity *= 0.92f;
+    // Beat detection compares against the previous analyzed frame, so skip it
+    // when no time has passed (host called Render twice with the same data).
+    if (dt > 0.0f) {
+        float bassDerivative = bass - prevBassEnergy_;
+        prevBassEnergy_ = bass;
+        if (bassDerivative > 0.12f)
+            audio_.beatIntensity = 1.0f;
+        else
+            audio_.beatIntensity *= powf(0.92f, dt * 60.0f);
+    }
 
     float flux = 0;
     for (int i = 0; i < 256; i++) {
@@ -774,16 +822,44 @@ void Visualization::AnalyzeAudio(const unsigned char spectrum[2][576],
         if (diff > 0) flux += diff;
         prevSpectrum_[i] = raw[i];
     }
-    audio_.spectralFlux = lerp(audio_.spectralFlux, flux / 64.0f, 0.3f);
+    audio_.spectralFlux = lerp(audio_.spectralFlux, flux / 64.0f, kFlux);
+}
+
+// ============================================================
+// Phase integration — continuous motion through preset morphs
+// ============================================================
+
+void Visualization::AdvancePhases(float dt, const Preset& p) {
+    phase_.waveX  = wrapPhase(phase_.waveX  + dt * p.waveSpeedX,  PHASE_WRAP);
+    phase_.waveY  = wrapPhase(phase_.waveY  + dt * p.waveSpeedY,  PHASE_WRAP);
+    phase_.ripple = wrapPhase(phase_.ripple + dt * p.rippleSpeed, PHASE_WRAP);
+    phase_.spiral = wrapPhase(phase_.spiral + dt * p.spiralSpeed, PHASE_WRAP);
+    phase_.warp   = wrapPhase(phase_.warp   + dt * p.warpSpeed,   PHASE_WRAP);
+    phase_.flow   = wrapPhase(phase_.flow   + dt * p.flowSpeed,   PHASE_WRAP);
+    phase_.cam    = wrapPhase(phase_.cam    + dt * p.camSpeed,    PHASE_WRAP);
+    phase_.hue    = wrapPhase(phase_.hue    + dt * p.hueSpeed,    1.0f);
 }
 
 // ============================================================
 // Surface generation — the core visual engine
 // ============================================================
 
-void Visualization::GenerateSurface(float time) {
-    Preset p = GetActivePreset();
-    float gridScale = 2.0f / (GRID_SIZE - 1);
+void Visualization::GenerateSurface(const Preset& p) {
+    const float time = time_;
+    const float gridScale = 2.0f / (GRID_SIZE - 1);
+    const float edgeFalloff = fmaxf(p.edgeFalloff, 0.001f);
+
+    // Flow direction is constant for the whole frame
+    const float flowDirX = cosf(p.flowAngle);
+    const float flowDirY = sinf(p.flowAngle);
+
+    // Wyvill blob centers are constant for the whole frame
+    float blobX[4], blobY[4];
+    for (int bi = 0; bi < 4; bi++) {
+        float bPhase = (float)bi * PI * 0.5f;
+        blobX[bi] = cosf(bPhase + time * 0.25f) * 0.5f;
+        blobY[bi] = sinf(bPhase + time * 0.2f) * 0.5f;
+    }
 
     for (int row = 0; row < GRID_SIZE; row++) {
         float freqT = (float)row / (float)(GRID_SIZE - 1);
@@ -808,18 +884,15 @@ void Visualization::GenerateSurface(float time) {
             }
 
             // --- Grid XY warping (organic flowing distortion) ---
-            float wx = gx + sinf(gy * p.warpFreqY * PI + time * p.warpSpeed)
+            float wx = gx + sinf(gy * p.warpFreqY * PI + phase_.warp)
                            * p.warpAmountX * (1.0f + audio_.bass * 0.5f);
-            float wy = gy + cosf(gx * p.warpFreqX * PI + time * p.warpSpeed * 0.7f)
+            float wy = gy + cosf(gx * p.warpFreqX * PI + phase_.warp * 0.7f)
                            * p.warpAmountY * (1.0f + audio_.mid * 0.5f);
 
             // --- Flow field displacement (directional streaming) ---
             if (p.flowScale > 0.001f) {
-                float flowDirX = cosf(p.flowAngle);
-                float flowDirY = sinf(p.flowAngle);
-                // Phase = projection along flow direction + time
-                float flowPhase = (gx * flowDirX + gy * flowDirY) * 3.0f
-                                + time * p.flowSpeed;
+                // Phase = projection along flow direction + integrated time
+                float flowPhase = (gx * flowDirX + gy * flowDirY) * 3.0f + phase_.flow;
                 // Displace perpendicular to flow direction for streaming fabric effect
                 wx += sinf(flowPhase) * p.flowScale * (-flowDirY)
                     * (1.0f + audio_.totalEnergy * 0.5f);
@@ -840,32 +913,32 @@ void Visualization::GenerateSurface(float time) {
             }
 
             // --- Crossing sine waves ---
-            z += sinf(wx * p.waveFreqX * PI + time * p.waveSpeedX)
-               * cosf(wy * p.waveFreqY * PI + time * p.waveSpeedY)
+            z += sinf(wx * p.waveFreqX * PI + phase_.waveX)
+               * cosf(wy * p.waveFreqY * PI + phase_.waveY)
                * p.waveAmp;
 
             // --- Triangle wave ridges (sharper peaks than sine) ---
             if (p.triWaveAmp > 0.001f) {
-                z += triWave(wx * p.waveFreqX * PI + time * p.waveSpeedX * 1.1f)
-                   * triWave(wy * p.waveFreqY * PI + time * p.waveSpeedY * 0.9f)
+                z += triWave(wx * p.waveFreqX * PI + phase_.waveX * 1.1f)
+                   * triWave(wy * p.waveFreqY * PI + phase_.waveY * 0.9f)
                    * p.triWaveAmp;
             }
 
             // --- Square wave plateaus (flat-top mesas) ---
             if (p.sqWaveAmp > 0.001f) {
-                z += sqWave(wx * p.waveFreqX * PI * 0.5f + time * p.waveSpeedX * 0.6f)
-                   * sqWave(wy * p.waveFreqY * PI * 0.5f + time * p.waveSpeedY * 0.5f)
+                z += sqWave(wx * p.waveFreqX * PI * 0.5f + phase_.waveX * 0.6f)
+                   * sqWave(wy * p.waveFreqY * PI * 0.5f + phase_.waveY * 0.5f)
                    * p.sqWaveAmp * 0.3f;
             }
 
             // --- Concentric ripple ---
             float r = sqrtf(wx * wx + wy * wy);
-            z += sinf(r * p.rippleFreq * PI - time * p.rippleSpeed) * p.rippleAmp;
+            z += sinf(r * p.rippleFreq * PI - phase_.ripple) * p.rippleAmp;
 
             // --- Spiral arms ---
             if (p.spiralAmp > 0.001f) {
                 float angle = atan2f(wy, wx);
-                z += sinf(angle * p.spiralArms + r * p.spiralTightness * PI - time * p.spiralSpeed)
+                z += sinf(angle * p.spiralArms + r * p.spiralTightness * PI - phase_.spiral)
                    * p.spiralAmp;
             }
 
@@ -873,10 +946,8 @@ void Visualization::GenerateSurface(float time) {
             // 4 drifting blobs whose height is driven by different bass frequencies
             if (p.wyvillScale > 0.001f) {
                 for (int bi = 0; bi < 4; bi++) {
-                    float bPhase = (float)bi * PI * 0.5f;
-                    float bx = cosf(bPhase + time * 0.25f) * 0.5f;
-                    float by = sinf(bPhase + time * 0.2f) * 0.5f;
-                    float dist = sqrtf((wx - bx) * (wx - bx) + (wy - by) * (wy - by));
+                    float dx = wx - blobX[bi], dy = wy - blobY[bi];
+                    float dist = sqrtf(dx * dx + dy * dy);
                     z += Wyvill(dist * 2.5f) * audio_.spectrum[bi * 16] * p.wyvillScale;
                 }
             }
@@ -890,7 +961,7 @@ void Visualization::GenerateSurface(float time) {
             z *= p.amplitude;
 
             // --- Two-tone color: frequency-mapped hue ---
-            float hue = lerp(p.hueLow, p.hueHigh, freqT) + time * p.hueSpeed;
+            float hue = lerp(p.hueLow, p.hueHigh, freqT) + phase_.hue;
             float bright = p.brightness
                          * (0.3f + specEnergy * p.glowIntensity * 0.7f
                             + audio_.totalEnergy * 0.3f
@@ -907,7 +978,7 @@ void Visualization::GenerateSurface(float time) {
             float edgeDistYRadial = (float)GRID_SIZE;
             float edgeDistY = lerp(edgeDistYFlat, edgeDistYRadial, p.radialMix);
             float edgeDist = fminf(edgeDistX, edgeDistY);
-            float alpha = smoothstep(clamp01(edgeDist / p.edgeFalloff));
+            float alpha = smoothstep(clamp01(edgeDist / edgeFalloff));
 
             int idx = row * GRID_SIZE + col;
             vertices_[idx] = {wx, z, wy, cr, cg, cb, alpha};
@@ -919,10 +990,11 @@ void Visualization::GenerateSurface(float time) {
 // Camera — orbit with beat shake, drift, and tilt
 // ============================================================
 
-void Visualization::ComputeCamera(float time, float aspectRatio, float* outMatrix) const {
+void Visualization::ComputeCamera(float aspectRatio, float* outMatrix) const {
     Preset p = GetActivePreset();
+    const float time = time_;
 
-    float angle = time * p.camSpeed;
+    float angle = phase_.cam;
     float dist = p.camDist + audio_.bass * 0.4f;
     dist *= (1.0f - audio_.beatIntensity * 0.04f);
     float height = p.camHeight + sinf(time * 0.2f) * 0.3f + audio_.mid * 0.3f;
@@ -976,7 +1048,7 @@ void Visualization::ComputeCamera(float time, float aspectRatio, float* outMatri
     float fov = p.camFOV;
     float nearZ = 0.1f, farZ = 50.0f;
     float yScale = 1.0f / tanf(fov * 0.5f);
-    float xScale = yScale / aspectRatio;
+    float xScale = yScale / (aspectRatio > 0.0001f ? aspectRatio : 1.0f);
     float zRange = farZ / (farZ - nearZ);
 
     float proj[16] = {
@@ -1003,10 +1075,12 @@ void Visualization::ComputeCamera(float time, float aspectRatio, float* outMatri
 Preset Visualization::GetActivePreset() const {
     if (morphT_ >= 1.0f)
         return g_presets[currentPreset_];
-    return LerpPreset(g_presets[currentPreset_], g_presets[targetPreset_], smoothstep(morphT_));
+    // Morph from the snapshot of what was on screen, so changing presets
+    // mid-transition never pops.
+    return LerpPreset(fromPreset_, g_presets[targetPreset_], smoothstep(morphT_));
 }
 
-Preset Visualization::LerpPreset(const Preset& a, const Preset& b, float t) const {
+Preset Visualization::LerpPreset(const Preset& a, const Preset& b, float t) {
     Preset r = {};
     r.name = b.name;
 
@@ -1023,12 +1097,28 @@ Preset Visualization::LerpPreset(const Preset& a, const Preset& b, float t) cons
     LP(radialMix);
     LP(bassScale); LP(trebleDetail); LP(amplitude);
     LP(edgeFalloff);
-    LP(hueLow); LP(hueHigh); LP(hueSpeed); LP(saturation); LP(brightness); LP(glowIntensity);
+    LP(hueSpeed); LP(saturation); LP(brightness); LP(glowIntensity);
     LP(camDist); LP(camHeight); LP(camSpeed); LP(camFOV); LP(camShake); LP(camTilt);
     LP(fadeAmount);
     #undef LP
 
+    // Hue is circular: move the base hue the short way round the color wheel
+    // (so red→magenta doesn't sweep through green), and lerp the gradient span
+    // separately so the result lands exactly on b's gradient at t = 1.
+    float dh = b.hueLow - a.hueLow;
+    dh -= floorf(dh + 0.5f);                       // shortest signed distance
+    r.hueLow = a.hueLow + dh * t;
+    r.hueHigh = r.hueLow + lerp(a.hueHigh - a.hueLow, b.hueHigh - b.hueLow, t);
+
     return r;
+}
+
+void Visualization::StartTransition(int target) {
+    fromPreset_ = GetActivePreset();   // capture before changing any state
+    targetPreset_ = target;
+    morphT_ = 0;
+    presetTimer_ = 0;
+    presetChanged_ = true;
 }
 
 // ============================================================
@@ -1038,19 +1128,19 @@ Preset Visualization::LerpPreset(const Preset& a, const Preset& b, float t) cons
 void Visualization::Update(float deltaTime,
                            const unsigned char spectrum[2][576],
                            const unsigned char waveform[2][576]) {
-    time_ += deltaTime;
+    if (!(deltaTime >= 0.0f)) deltaTime = 0.0f;   // also rejects NaN
+    lastDt_ = deltaTime;
+    time_ = wrapPhase(time_ + deltaTime, PHASE_WRAP);
 
-    AnalyzeAudio(spectrum, waveform);
+    AnalyzeAudio(deltaTime, spectrum, waveform);
 
     // Auto-preset cycling — sequential like WhiteCap's slideshow
     presetTimer_ += deltaTime;
     if (presetTimer_ >= presetInterval_ && morphT_ >= 1.0f) {
-        presetTimer_ = 0;
-        targetPreset_ = (currentPreset_ + 1) % NUM_PRESETS;
-        morphT_ = 0;
+        StartTransition((currentPreset_ + 1) % NUM_PRESETS);
     }
 
-    // Advance morph — WhiteCap-style easing
+    // Advance morph — WhiteCap-style easing (~2.5 s)
     if (morphT_ < 1.0f) {
         morphT_ += deltaTime * 0.4f;
         if (morphT_ >= 1.0f) {
@@ -1059,41 +1149,48 @@ void Visualization::Update(float deltaTime,
         }
     }
 
-    GenerateSurface(time_);
+    Preset p = GetActivePreset();
+    AdvancePhases(deltaTime, p);
+    GenerateSurface(p);
 }
 
 void Visualization::GetViewProjectionMatrix(float* outMatrix, float aspectRatio) const {
-    ComputeCamera(time_, aspectRatio, outMatrix);
+    ComputeCamera(aspectRatio, outMatrix);
 }
 
 float Visualization::GetFadeAmount() const {
-    return GetActivePreset().fadeAmount;
+    // Preset fade values are per-frame amounts tuned at 60 fps; convert so
+    // trail length is the same on any refresh rate.
+    float f = clamp01(GetActivePreset().fadeAmount);
+    return frameRateIndependent(f, lastDt_);
 }
 
 void Visualization::NextPreset() {
-    if (morphT_ < 1.0f) { currentPreset_ = targetPreset_; morphT_ = 1.0f; }
-    targetPreset_ = (currentPreset_ + 1) % NUM_PRESETS;
-    morphT_ = 0;
-    presetTimer_ = 0;
+    StartTransition((targetPreset_ + 1) % NUM_PRESETS);
 }
 
 void Visualization::PrevPreset() {
-    if (morphT_ < 1.0f) { currentPreset_ = targetPreset_; morphT_ = 1.0f; }
-    targetPreset_ = (currentPreset_ - 1 + NUM_PRESETS) % NUM_PRESETS;
-    morphT_ = 0;
-    presetTimer_ = 0;
+    StartTransition((targetPreset_ - 1 + NUM_PRESETS) % NUM_PRESETS);
 }
 
 void Visualization::RandomPreset() {
-    if (morphT_ < 1.0f) { currentPreset_ = targetPreset_; morphT_ = 1.0f; }
-    targetPreset_ = rand() % NUM_PRESETS;
-    morphT_ = 0;
-    presetTimer_ = 0;
+    if (NUM_PRESETS < 2) return;
+    // xorshift32 — tiny, seeded per instance, never repeats the current preset
+    rngState_ ^= rngState_ << 13;
+    rngState_ ^= rngState_ >> 17;
+    rngState_ ^= rngState_ << 5;
+    int offset = 1 + (int)(rngState_ % (uint32_t)(NUM_PRESETS - 1));
+    StartTransition((targetPreset_ + offset) % NUM_PRESETS);
 }
 
 const char* Visualization::GetCurrentPresetName() const {
-    if (morphT_ < 1.0f) return g_presets[targetPreset_].name;
-    return g_presets[currentPreset_].name;
+    return g_presets[targetPreset_].name;
+}
+
+bool Visualization::ConsumePresetChanged() {
+    bool changed = presetChanged_;
+    presetChanged_ = false;
+    return changed;
 }
 
 } // namespace ombro

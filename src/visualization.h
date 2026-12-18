@@ -116,12 +116,18 @@ public:
     void RandomPreset();
     const char* GetCurrentPresetName() const;
 
+    // True once after the displayed preset changes (for window title / OSD)
+    bool ConsumePresetChanged();
+
 private:
-    void AnalyzeAudio(const unsigned char spectrum[2][576],
+    void AnalyzeAudio(float dt,
+                      const unsigned char spectrum[2][576],
                       const unsigned char waveform[2][576]);
-    void GenerateSurface(float time);
-    void ComputeCamera(float time, float aspectRatio, float* outMatrix) const;
-    Preset LerpPreset(const Preset& a, const Preset& b, float t) const;
+    void AdvancePhases(float dt, const Preset& p);
+    void GenerateSurface(const Preset& p);
+    void ComputeCamera(float aspectRatio, float* outMatrix) const;
+    void StartTransition(int target);
+    static Preset LerpPreset(const Preset& a, const Preset& b, float t);
     Preset GetActivePreset() const;
 
     static void HSVtoRGB(float h, float s, float v, float& r, float& g, float& b);
@@ -134,12 +140,26 @@ private:
     float prevBassEnergy_ = 0;
     float prevSpectrum_[256] = {};
 
+    // Free-running clock for fixed-rate motion. Wrapped (see Update) so float
+    // precision never degrades during long sessions.
     float time_ = 0;
+    float lastDt_ = 0;
+
+    // Integrated phases for every preset-controlled speed. Using
+    // phase += dt * speed (instead of time * speed) keeps motion continuous
+    // while speeds morph between presets.
+    struct Phases {
+        float waveX, waveY, ripple, spiral, warp, flow, cam, hue;
+    } phase_ = {};
+
     int currentPreset_ = 0;
     int targetPreset_ = 0;
+    Preset fromPreset_ = {};   // snapshot of what was on screen when morph began
     float morphT_ = 1.0f;
     float presetTimer_ = 0;
     float presetInterval_ = 15.0f;
+    bool presetChanged_ = true;
+    uint32_t rngState_ = 0x9E3779B9u;
 };
 
 } // namespace ombro

@@ -1,0 +1,60 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  msvc:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, Win32]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -G "Visual Studio 17 2022" -A ${{ matrix.arch }}
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Check exports
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem build/bin -Recurse -Filter vis_ombro.dll | Select-Object -First 1
+          $vsDir = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vsDir\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          $exports = & $dumpbin.FullName /exports $dll.FullName | Out-String
+          foreach ($name in 'winampVisGetHeader', 'cabrioVisGetHeader', 'winampUninstallPlugin') {
+            if ($exports -notmatch "\b$name\b") { Write-Error "Missing export: $name"; exit 1 }
+          }
+          Write-Host "All exports present in $($dll.FullName)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vis_ombro-${{ matrix.arch }}
+          path: build/bin/**/vis_ombro.dll
+
+  mingw:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64-posix g++-mingw-w64-i686-posix
+
+      - name: Cross-compile (x64 and x86)
+        run: |
+          for triple in x86_64-w64-mingw32 i686-w64-mingw32; do
+            cat > tc-$triple.cmake <<EOF
+          set(CMAKE_SYSTEM_NAME Windows)
+          set(CMAKE_C_COMPILER $triple-gcc)
+          set(CMAKE_CXX_COMPILER $triple-g++)
+          set(CMAKE_RC_COMPILER $triple-windres)
+          EOF
+            cmake -S . -B build-$triple -DCMAKE_TOOLCHAIN_FILE=tc-$triple.cmake -DCMAKE_BUILD_TYPE=Release \
+                  -DCMAKE_CXX_FLAGS=-Werror
+            cmake --build build-$triple
+          done

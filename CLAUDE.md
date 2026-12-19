@@ -16,12 +16,19 @@ ombro/
 ├── ombro.def              # DLL export definitions (undecorated symbols)
 ├── .gitignore             # Build artifacts exclusions
 ├── .github/workflows/
-│   └── build.yml          # CI: MSVC x64/Win32 + MinGW cross-compile, export check
+│   └── build.yml          # CI: MSVC x64/Win32 + MinGW cross-compile, export check, engine tests
+├── tests/
+│   ├── CMakeLists.txt     # Standalone, platform-free test build (Linux/macOS/Windows)
+│   └── engine_tests.cpp   # Engine + overlay tests (continuity, beats, slideshow, overlay)
 └── src/
     ├── version.h          # Single source of truth for version number + host description
-    ├── ombro.rc           # Windows VERSIONINFO resource
+    ├── resource.h         # Resource IDs (settings dialog)
+    ├── ombro.rc           # Windows resources: VERSIONINFO + settings dialog
     ├── plugin.h           # Winamp/Cabrio vis plugin interface (structs, IPC, commands)
     ├── plugin.cpp         # DLL entry point, exports, plugin lifecycle, window management
+    ├── config.h/.cpp      # Persistent settings (INI via host's settings directory)
+    ├── vertex.h           # Vertex struct (no Windows headers — keeps the engine portable)
+    ├── overlay.h/.cpp     # On-screen display: vector stroke font, preset names, help panel
     ├── shaders.h          # Embedded HLSL shaders (wireframe + fullscreen fade)
     ├── renderer.h         # D3D11 renderer class declaration
     ├── renderer.cpp       # D3D11 renderer: device, swap chain, ping-pong afterglow, draw
@@ -39,12 +46,15 @@ ombro/
 - Window is created per-monitor DPI aware (dynamically loaded, Win10 1607+) and handles `WM_DPICHANGED`
 - Borderless fullscreen hides the cursor and keeps the display awake (`SetThreadExecutionState`)
 - Rendering is skipped while minimized (audio analysis and preset clock keep running)
-- Window title shows the active preset name
+- Window title shows the active preset name; on-screen preset name (`NAME  n/32`) fades in/out on change when enabled
+- **Settings** (`config.h/.cpp`): `<host ini dir>\Plugins\vis_ombro.ini` (from `IPC_GETINIDIRECTORYW`; falls back to the DLL's folder). *Options* (auto-cycle, seconds per preset, shuffle, resume last preset, show names, start fullscreen) are written only by the config dialog; *state* (last preset, window rect) only when the visualization closes — separate keys, so the two threads never clobber each other. A saved window rect is ignored if it's no longer on a connected monitor
+- **Config dialog** (`IDD_CONFIG` in `ombro.rc`) runs on the UI thread on its own `Settings` copy; on OK it saves and posts `WM_OMBRO_RELOAD_SETTINGS` to the vis window, which reloads on the vis thread (`g_visWindowShared` is the only cross-thread variable, an `std::atomic<HWND>`)
 - Host description string is plain ASCII (hosts display it in the ANSI code page)
 
 ### Renderer (`renderer.h`, `renderer.cpp`)
 - Direct3D 11 with feature level 11.0 (fallback to 10.1); device creation falls back hardware → WARP, flip-model swap chain (`FLIP_DISCARD` → `FLIP_SEQUENTIAL`) → legacy `DISCARD` for Windows 7, and debug layer → no debug layer
 - Every D3D call that can fail is checked. **Device lost** (removed/reset/hung, or render targets that can't be rebuilt after a resize) sets `IsDeviceLost()`; the plugin calls `HandleDeviceLost()` each frame until the whole pipeline is rebuilt. Draw calls are no-ops while not ready
+- Frame sequence: `BeginFrame` → `DrawLines` (surface, into the afterglow target) → `Composite` (afterglow → back buffer) → `DrawLines` (overlay, straight onto the back buffer so text never smears into the trails) → `Present`
 - DXGI's Alt+Enter exclusive-fullscreen is disabled (`DXGI_MWA_NO_ALT_ENTER`) — we use our own borderless fullscreen
 - **Ping-pong afterglow**: two R16G16B16A16_FLOAT offscreen render targets for banding-free fade trails; each frame fades the previous frame and composites new wireframe, then copies to the swap chain back buffer
 - **Additive blending** for wireframe lines — creates phosphor-glow at line intersections (WhiteCap signature)
@@ -66,16 +76,22 @@ ombro/
   - **Concentric ripples** — `sin(r·freq - t)`
   - **Spiral arms** — `sin(θ·arms + r·tightness - t)`
   - **Wyvill organic blobs** — 4 drifting metaball-like peaks using `Wyvill(r)` = `(1-r²)³` falloff, height driven by bass frequency bins
-- **Audio analysis**: per-bin fast-attack/slow-decay smoothing, bass/mid/treble band extraction, beat detection, spectral flux
+- **Audio analysis**: per-bin fast-attack/slow-decay smoothing, bass/mid/treble band extraction, spectral flux
+- **Adaptive beat detection**: a beat is rising bass energy that exceeds its ~1 s running mean by `max(0.06, 1.5σ)`, with a 150 ms refractory period. Works on quiet and loud masters alike; steady tones don't fire
 - **Edge falloff**: per-vertex alpha fades at grid boundaries (adapts to radial topology — Y-edge wraps in radial mode)
 - **Two-tone color**: frequency-mapped hue gradient (bass=one color, treble=another) with per-vertex brightness from spectrum energy
 - **32 presets** ordered as a curated 8-act visual journey (calm awakening → exploration → building energy → heat → peak intensity → exotic radial → digital → wind down), sequential cycling like WhiteCap's slideshow with smooth morphing transitions (~2.5s)
-- Auto-cycles presets every 15 seconds in sequential order
+- Slideshow: auto-cycles every N seconds (default 15, `SetCycleInterval` clamps 3–600), sequential or shuffled; `SetAutoCycle(false)` locks the current preset; `SetPreset(i, immediate)` resumes a saved preset
 - Camera orbits with beat-reactive shake, FOV per preset, gentle roll, and look-at drift
 - **Integrated phases**: every preset-controlled speed (wave, ripple, spiral, warp, flow, camera orbit, hue cycling) advances a phase accumulator (`phase += dt * speed`) rather than computing `time * speed`. This keeps motion continuous while speeds morph — `time * speed` made transitions whip around harder the longer the visualizer ran. `time_` and phases wrap at 200π, so **every constant multiplier applied to them must be a multiple of 0.01** to stay continuous across the wrap
 - **Frame-rate independence**: audio smoothing, beat decay and afterglow fade are tuned at 60 fps and converted with `1 - (1-k)^(dt·60)`, so 30/60/144 Hz look identical
 - **Morph retargeting**: a transition starts from a snapshot of what's on screen (`fromPreset_`), so pressing next/prev/random mid-morph never pops. Hue morphs take the short way round the color wheel
 - Random preset never repeats the current one
+
+### Overlay (`overlay.h`, `overlay.cpp`)
+- Vector stroke font (A–Z, 0–9, common punctuation) on a 4×6 grid, drawn as line lists through the wireframe pipeline — glowing text in the same style as the visuals, no font files or GDI/DirectWrite
+- Status message (lower third, fade in → hold → fade out) and a toggleable help panel; text scales down to fit any window width
+- Every preset name must be drawable — `EveryPresetNameIsDrawable` fails if a new preset uses a character without a glyph
 
 ### Shaders (`shaders.h`)
 - `g_wireframeVS` / `g_wireframePS` — transform vertices by view-proj matrix, pass-through per-vertex color
@@ -108,6 +124,16 @@ cmake -S . -B build-mingw -DCMAKE_TOOLCHAIN_FILE=mingw.cmake -DCMAKE_BUILD_TYPE=
 cmake --build build-mingw
 ```
 
+## Tests
+
+```bash
+cmake -S tests -B build-tests && cmake --build build-tests && ctest --test-dir build-tests --output-on-failure
+```
+
+Platform-free (the engine and overlay only depend on `vertex.h`); ~40 s in Release because some tests simulate minutes of playback. CI runs them with GCC (`-Werror`) and MSVC. They have also been run clean under ASan/UBSan. Covers: finite output under extreme input, motion continuity as uptime grows, no pop on mid-morph retarget, frame-rate independence (fade, beats), slideshow (sequential, lock, shuffle, random), beat detection (typical, quiet master, steady tone, silence, fast roll), overlay geometry and fitting.
+
+The Win32 layer (`plugin.cpp`, `config.cpp`, `renderer.cpp`) has no automated runtime tests — Wine does not start in the cloud dev container — so changes there need a manual check in a real host.
+
 To bump the version, edit `src/version.h` only — the DLL description, config dialog and VERSIONINFO all read from it.
 
 ## Plugin Contract Summary
@@ -127,10 +153,15 @@ Audio data: `spectrumData[2][576]` (frequency bins 0–255) and `waveformData[2]
 |-----|--------|
 | Left/Right Arrow | Previous/next preset |
 | Space | Random preset |
+| Scroll Lock | Lock / unlock the current preset (session only) |
+| F1 | Show / hide the controls help |
+| F2 | Show the current preset name |
 | F11 / Double-click | Toggle fullscreen |
 | Escape | Exit fullscreen, or close visualization |
 
-Unhandled keystrokes are forwarded to the host window for media playback control.
+Unhandled keystrokes are forwarded to the host window for media playback control — avoid binding letter keys (Winamp uses Z/X/C/V/B, L, J…).
+
+Options are set in the host's plugin config ("Configure" button), which opens the Ombro Settings dialog.
 
 ## License
 

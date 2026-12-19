@@ -17,6 +17,8 @@ add_library(vis_ombro SHARED
     src/plugin.cpp
     src/renderer.cpp
     src/visualization.cpp
+    src/overlay.cpp
+    src/config.cpp
     src/ombro.rc
     ombro.def
 )

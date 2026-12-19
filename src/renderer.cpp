@@ -238,7 +238,7 @@ void Renderer::DrawLines(const Vertex* vertices, int vertexCount,
     context_->DrawIndexed(indexCount, 0, 0);
 }
 
-void Renderer::EndFrame() {
+void Renderer::Composite() {
     if (!IsReady()) return;
 
     int curr = 1 - currentFrame_;
@@ -274,6 +274,16 @@ void Renderer::EndFrame() {
     ID3D11ShaderResourceView* nullSRV = nullptr;
     context_->PSSetShaderResources(0, 1, &nullSRV);
 
+    // Leave line-drawing state bound so overlay DrawLines() calls land on the
+    // back buffer, on top of the afterglow, without entering the trails.
+    context_->RSSetState(wireRaster_);
+    context_->OMSetBlendState(additiveBlendState_, blendFactor, 0xFFFFFFFF);
+}
+
+void Renderer::Present() {
+    if (!IsReady()) return;
+
+    int curr = 1 - currentFrame_;
     HRESULT hr = swapChain_->Present(1, 0);
     if (IsDeviceLostError(hr)) {
         deviceLost_ = true;

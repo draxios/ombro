@@ -1,6 +1,29 @@
-// Ombro — Windows version resource (shown in Explorer > Properties > Details)
-#include <winver.h>
+// Ombro — Windows resources: version info and the settings dialog
+#include <windows.h>
 #include "version.h"
+#include "resource.h"
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+IDD_CONFIG DIALOGEX 0, 0, 262, 186
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Ombro Settings"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    GROUPBOX        "Slideshow", -1, 7, 7, 248, 80
+    AUTOCHECKBOX    "&Automatically move on to the next preset", IDC_AUTOCYCLE, 15, 20, 230, 10
+    LTEXT           "&Seconds per preset:", IDC_INTERVAL_LABEL, 27, 36, 70, 10
+    EDITTEXT        IDC_INTERVAL, 100, 34, 36, 12, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "(3 - 600)", IDC_INTERVAL_RANGE, 141, 36, 50, 10
+    AUTOCHECKBOX    "S&huffle (random order instead of the curated journey)", IDC_SHUFFLE, 27, 52, 220, 10
+    AUTOCHECKBOX    "&Resume at the preset shown when last closed", IDC_RESUME, 15, 69, 230, 10
+    GROUPBOX        "Display", -1, 7, 93, 248, 46
+    AUTOCHECKBOX    "Show preset &names on screen", IDC_SHOWNAMES, 15, 106, 230, 10
+    AUTOCHECKBOX    "Start in &fullscreen", IDC_FULLSCREEN, 15, 122, 230, 10
+    LTEXT           "Press F1 in the visualization window to see the keyboard controls.", -1, 7, 146, 248, 10
+    DEFPUSHBUTTON   "OK", IDOK, 151, 165, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 205, 165, 50, 14
+END
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION    OMBRO_VERSION_MAJOR, OMBRO_VERSION_MINOR, OMBRO_VERSION_PATCH, 0

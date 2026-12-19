@@ -1,7 +1,7 @@
 #pragma once
 // Ombro — Wireframe math-soundscape visualization engine
 
-#include "renderer.h"
+#include "vertex.h"
 #include <vector>
 #include <cstdint>
 
@@ -119,6 +119,28 @@ public:
     // True once after the displayed preset changes (for window title / OSD)
     bool ConsumePresetChanged();
 
+    // --- Slideshow control (WhiteCap-style config cycling) ---
+    // Auto-cycle off = the current preset stays until the user changes it.
+    void SetAutoCycle(bool on) { autoCycle_ = on; presetTimer_ = 0; }
+    bool GetAutoCycle() const { return autoCycle_; }
+    // Seconds each preset is shown before morphing on (clamped to 3..600)
+    void SetCycleInterval(float seconds);
+    float GetCycleInterval() const { return presetInterval_; }
+    // Shuffle = auto-cycle picks a random preset instead of the next in the journey
+    void SetShuffle(bool on) { shuffle_ = on; }
+    bool GetShuffle() const { return shuffle_; }
+    // Jump to a preset: immediately (e.g. resuming at startup) or via a morph
+    void SetPreset(int index, bool immediate);
+    // Index of the preset on screen (or being morphed to)
+    int GetPresetIndex() const { return targetPreset_; }
+    static int GetPresetCount();
+    static const char* GetPresetName(int index);
+
+    // Read-only access to the analyzed audio (diagnostics and tests)
+    const AudioData& GetAudio() const { return audio_; }
+    // Number of beats detected since Init (diagnostics and tests)
+    uint32_t GetBeatCount() const { return beatCount_; }
+
 private:
     void AnalyzeAudio(float dt,
                       const unsigned char spectrum[2][576],
@@ -127,6 +149,7 @@ private:
     void GenerateSurface(const Preset& p);
     void ComputeCamera(float aspectRatio, float* outMatrix) const;
     void StartTransition(int target);
+    int RandomOtherPreset();
     static Preset LerpPreset(const Preset& a, const Preset& b, float t);
     Preset GetActivePreset() const;
 
@@ -139,6 +162,12 @@ private:
     AudioData audio_ = {};
     float prevBassEnergy_ = 0;
     float prevSpectrum_[256] = {};
+
+    // Adaptive beat detector: running mean/variance of bass energy (~1 s window)
+    float bassMean_ = 0;
+    float bassVar_ = 0;
+    float timeSinceBeat_ = 0;
+    uint32_t beatCount_ = 0;
 
     // Free-running clock for fixed-rate motion. Wrapped (see Update) so float
     // precision never degrades during long sessions.
@@ -158,6 +187,8 @@ private:
     float morphT_ = 1.0f;
     float presetTimer_ = 0;
     float presetInterval_ = 15.0f;
+    bool autoCycle_ = true;
+    bool shuffle_ = false;
     bool presetChanged_ = true;
     uint32_t rngState_ = 0x9E3779B9u;
 };

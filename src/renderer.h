@@ -8,13 +8,9 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <cstdint>
+#include "vertex.h"
 
 namespace ombro {
-
-struct Vertex {
-    float x, y, z;
-    float r, g, b, a;
-};
 
 class Renderer {
 public:
@@ -33,8 +29,12 @@ public:
                    const uint32_t* indices, int indexCount,
                    const float* viewProj);
 
+    // Copy the afterglow frame to the back buffer. DrawLines() calls made after
+    // this draw on top (overlay text) without entering the afterglow trails.
+    void Composite();
+
     // Present the frame
-    void EndFrame();
+    void Present();
 
     int GetWidth() const { return width_; }
     int GetHeight() const { return height_; }

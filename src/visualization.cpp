@@ -758,6 +758,10 @@ void Visualization::Init() {
     memset(&audio_, 0, sizeof(audio_));
     memset(prevSpectrum_, 0, sizeof(prevSpectrum_));
     prevBassEnergy_ = 0;
+    bassMean_ = 0;
+    bassVar_ = 0;
+    timeSinceBeat_ = 0;
+    beatCount_ = 0;
 }
 
 // ============================================================
@@ -805,15 +809,34 @@ void Visualization::AnalyzeAudio(float dt,
     audio_.treble  = lerp(audio_.treble,  treble, kTreble);
     audio_.totalEnergy = audio_.bass * 0.5f + audio_.mid * 0.3f + audio_.treble * 0.2f;
 
-    // Beat detection compares against the previous analyzed frame, so skip it
-    // when no time has passed (host called Render twice with the same data).
+    // Adaptive beat detection. A beat is bass energy rising well above its
+    // recent average, where "well above" scales with how much the bass has
+    // been varying. This adapts to quiet vs. loud masters and bass-heavy vs.
+    // sparse mixes, where a fixed derivative threshold either fired constantly
+    // or never. A short refractory period stops one kick firing twice.
+    // Skipped when no time has passed (host rendered twice with the same data).
     if (dt > 0.0f) {
-        float bassDerivative = bass - prevBassEnergy_;
-        prevBassEnergy_ = bass;
-        if (bassDerivative > 0.12f)
+        const float kStats = 1.0f - expf(-dt / 1.0f);    // ~1 s memory
+        const float kMinThreshold = 0.06f;               // ignore noise-floor wobble
+        const float kSigmas = 1.5f;
+        const float kRefractory = 0.15f;                 // max ~400 BPM
+
+        float deviation = bass - bassMean_;
+        float threshold = fmaxf(kMinThreshold, kSigmas * sqrtf(bassVar_));
+        bool rising = bass > prevBassEnergy_;
+        timeSinceBeat_ += dt;
+
+        if (deviation > threshold && rising && timeSinceBeat_ >= kRefractory) {
             audio_.beatIntensity = 1.0f;
-        else
+            timeSinceBeat_ = 0.0f;
+            ++beatCount_;
+        } else {
             audio_.beatIntensity *= powf(0.92f, dt * 60.0f);
+        }
+
+        bassMean_ += kStats * deviation;
+        bassVar_  += kStats * (deviation * deviation - bassVar_);
+        prevBassEnergy_ = bass;
     }
 
     float flux = 0;
@@ -1134,10 +1157,13 @@ void Visualization::Update(float deltaTime,
 
     AnalyzeAudio(deltaTime, spectrum, waveform);
 
-    // Auto-preset cycling — sequential like WhiteCap's slideshow
-    presetTimer_ += deltaTime;
-    if (presetTimer_ >= presetInterval_ && morphT_ >= 1.0f) {
-        StartTransition((currentPreset_ + 1) % NUM_PRESETS);
+    // Auto-preset cycling — sequential like WhiteCap's slideshow, or shuffled
+    if (autoCycle_) {
+        presetTimer_ += deltaTime;
+        if (presetTimer_ >= presetInterval_ && morphT_ >= 1.0f) {
+            StartTransition(shuffle_ ? RandomOtherPreset()
+                                     : (currentPreset_ + 1) % NUM_PRESETS);
+        }
     }
 
     // Advance morph — WhiteCap-style easing (~2.5 s)
@@ -1173,14 +1199,46 @@ void Visualization::PrevPreset() {
     StartTransition((targetPreset_ - 1 + NUM_PRESETS) % NUM_PRESETS);
 }
 
-void Visualization::RandomPreset() {
-    if (NUM_PRESETS < 2) return;
+int Visualization::RandomOtherPreset() {
+    if (NUM_PRESETS < 2) return targetPreset_;
     // xorshift32 — tiny, seeded per instance, never repeats the current preset
     rngState_ ^= rngState_ << 13;
     rngState_ ^= rngState_ >> 17;
     rngState_ ^= rngState_ << 5;
     int offset = 1 + (int)(rngState_ % (uint32_t)(NUM_PRESETS - 1));
-    StartTransition((targetPreset_ + offset) % NUM_PRESETS);
+    return (targetPreset_ + offset) % NUM_PRESETS;
+}
+
+void Visualization::RandomPreset() {
+    StartTransition(RandomOtherPreset());
+}
+
+void Visualization::SetCycleInterval(float seconds) {
+    if (!(seconds >= 3.0f)) seconds = 3.0f;     // also catches NaN
+    if (seconds > 600.0f) seconds = 600.0f;
+    presetInterval_ = seconds;
+}
+
+void Visualization::SetPreset(int index, bool immediate) {
+    if (index < 0 || index >= NUM_PRESETS) index = 0;
+    if (immediate) {
+        currentPreset_ = targetPreset_ = index;
+        fromPreset_ = g_presets[index];
+        morphT_ = 1.0f;
+        presetTimer_ = 0;
+        presetChanged_ = true;
+    } else if (index != targetPreset_) {
+        StartTransition(index);
+    }
+}
+
+int Visualization::GetPresetCount() {
+    return NUM_PRESETS;
+}
+
+const char* Visualization::GetPresetName(int index) {
+    if (index < 0 || index >= NUM_PRESETS) return "";
+    return g_presets[index].name;
 }
 
 const char* Visualization::GetCurrentPresetName() const {
